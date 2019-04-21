@@ -231,6 +231,10 @@ Replace `python` by the full path if `python.exe` is not in your `PATH`
 environment. `%~dpn0` expands to the concatenation of the drive letter, the
 path, and the file name (without extension) of the invoked batch file.
 
+When such a batch file is detected, then the original script will not be
+directly executed by Wireshark. That has now become the responsibility of the
+batch file.
+
 
 ==== Extcap Arguments
 

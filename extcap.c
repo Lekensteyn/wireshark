@@ -223,6 +223,49 @@ extcap_dump_all(void)
     extcap_get_descriptions(print_extcap_description, NULL);
 }
 
+static gboolean
+is_valid_extcap_binary(const char *extcap_path)
+{
+    gboolean ok = TRUE;
+    if (!g_file_test(extcap_path, G_FILE_TEST_IS_REGULAR) ||
+        !g_file_test(extcap_path, G_FILE_TEST_IS_EXECUTABLE)) {
+        /* Not an executable file, definitely not an extcap binary. */
+        return FALSE;
+    }
+#ifdef _WIN32
+    /*
+     * If both foo.bat and foo.py exists, then assume that foo.bat is a wrapper
+     * script that ends up calling foo.py. Do not execute foo.py in that case.
+     */
+#define MAX_EXT_LEN 3
+    static const char exe_exts[][MAX_EXT_LEN + 1] = { "exe", "bat", "cmd" };
+    const char *dotpos = strrchr(extcap_path, '.');
+    if (!dotpos) {
+        return FALSE;
+    }
+    // If this is already an executable, just accept it.
+    for (unsigned i = 0; i < G_N_ELEMENTS(exe_exts); i++) {
+        if (g_ascii_strcasecmp(dotpos + 1, exe_exts[i]) == 0) {
+            return TRUE;
+        }
+    }
+
+    // Otherwise assume it to be a script and check that no wrapper exists.
+    const size_t noext_len = (size_t) (dotpos + 1 - extcap_path);
+    gchar *filename = g_new0(gchar, noext_len + MAX_EXT_LEN + 1);
+    memcpy(filename, extcap_path, noext_len);
+    for (unsigned i = 0; i < G_N_ELEMENTS(exe_exts); i++) {
+        memcpy(filename + noext_len, exe_exts[i], MAX_EXT_LEN + 1);
+        if (g_file_test(filename, G_FILE_TEST_IS_REGULAR)) {
+            ok = FALSE;
+            break;
+        }
+    }
+    g_free(filename);
+#endif
+    return ok;
+}
+
 /**
  * Obtains a list of extcap program paths. Use g_slist_free_full(paths, g_free)
  * to destroy the list.
@@ -239,9 +282,7 @@ extcap_get_extcap_paths(void)
         while ((file = g_dir_read_name(dir)) != NULL) {
             /* full path to extcap binary */
             gchar *extcap_path = g_strdup_printf("%s" G_DIR_SEPARATOR_S "%s", dirname, file);
-            /* treat anything executable as an extcap binary */
-            if (g_file_test(extcap_path, G_FILE_TEST_IS_REGULAR) &&
-                g_file_test(extcap_path, G_FILE_TEST_IS_EXECUTABLE)) {
+            if (is_valid_extcap_binary(extcap_path)) {
                 paths = g_slist_append(paths, extcap_path);
             } else {
                 g_free(extcap_path);
