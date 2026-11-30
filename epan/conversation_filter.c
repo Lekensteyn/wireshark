@@ -26,6 +26,7 @@ void conversation_filters_init(void)
 {
     // add_conversation_filter_protocol prepends entries to the list. Add
     // lower layers first so that upper-layer conversations take precedence.
+    add_conversation_filter_protocol("vsock");
     add_conversation_filter_protocol("eth");
     add_conversation_filter_protocol("ipv6");
     add_conversation_filter_protocol("ip");

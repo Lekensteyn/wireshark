@@ -1,9 +1,11 @@
 /* packet-vsock.c
  * Routines for AF_VSOCK dissection
  * Copyright 2016, Gerard Garcia <ggarcia@deic.uab.cat>
+ * Copyright 2026, Peter Wu <peter@lekensteyn.nl>
  *
- * Header definition:
- * https://github.com/GerardGarcia/linux/blob/vsockmon/include/uapi/linux/vsockmon.h
+ * Header definition and AF_VSOCK documentation:
+ * https://github.com/torvalds/linux/blob/master/include/uapi/linux/vsockmon.h
+ * https://www.man7.org/linux/man-pages/man7/vsock.7.html
  *
  * Wireshark - Network traffic analyzer
  * By Gerald Combs <gerald@wireshark.org>
@@ -19,27 +21,42 @@
 
 #include <config.h>
 #include <epan/packet.h>
+#include <epan/proto_data.h>
 #include <wsutil/pint.h>
 #include <epan/address_types.h>
+#include <epan/conversation.h>
+#include <epan/conversation_filter.h>
+#include <epan/decode_as.h>
+#include <epan/follow.h>
+#include <epan/to_str.h>
 #include <wiretap/wtap.h>
+#include <wsutil/utf8_entities.h>
 
 void proto_register_vsock(void);
 void proto_reg_handoff_vsock(void);
 
+static int vsock_follow_tap;
+
 static int proto_vsock;
 static int vsock_address_type = -1;
 static dissector_handle_t vsock_handle;
+static uint32_t vsock_stream_count;
+
+static dissector_table_t vsock_dissector_table;
 
 /* Generic header related fields */
 static int hf_vsock_src_cid;
 static int hf_vsock_src_port;
 static int hf_vsock_dst_cid;
 static int hf_vsock_dst_port;
+static int hf_vsock_cid;
+static int hf_vsock_port;
 static int hf_vsock_op;
 static int hf_vsock_t;
 static int hf_vsock_t_len;
 static int hf_vsock_reserved;
 static int hf_vsock_payload;
+static int hf_vsock_stream;
 
 /* Virtio related fields */
 static int hf_virtio_src_cid;
@@ -97,6 +114,140 @@ static const value_string virtio_vsock_op_names[] = {
 
 #define VSOCK_MIN_LENGTH 32
 
+/* 2^64 unsigned int len: 20 digits plus NUL */
+#define VSOCK_ADDR_STR_MAX_LEN 21
+
+/* p_get_proto_data identifiers. */
+#define VSOCK_PINFO_KEY 0 /* vsock_p_info_t */
+
+/* Per-packet metadata. */
+typedef struct {
+    uint32_t    srcport, dstport;
+    uint32_t    stream;
+} vsock_p_info_t;
+
+static vsock_p_info_t *
+vsock_get_packet_info(packet_info *pinfo)
+{
+    return (vsock_p_info_t *)p_get_proto_data(pinfo->pool, pinfo, proto_vsock, VSOCK_PINFO_KEY);
+}
+
+static void
+vsock_src_prompt(packet_info *pinfo, char *result)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    uint32_t port = vsock_pd ? vsock_pd->srcport : 0;
+
+    snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "source (%u%s)", port, UTF8_RIGHTWARDS_ARROW);
+}
+
+static void *
+vsock_src_value(packet_info *pinfo)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    // Limitation: privileged port 0 cannot be represented. If necessary, it
+    // could be mapped to something like 0xffffffff (VMADDR_PORT_ANY) which is
+    // not a valid destination port.
+    return vsock_pd ? GUINT_TO_POINTER(vsock_pd->srcport) : NULL;
+}
+
+static void
+vsock_dst_prompt(packet_info *pinfo, char *result)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    uint32_t port = vsock_pd ? vsock_pd->dstport : 0;
+
+    snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "destination (%s%u)", UTF8_RIGHTWARDS_ARROW, port);
+}
+
+static void *
+vsock_dst_value(packet_info *pinfo)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    return vsock_pd ? GUINT_TO_POINTER(vsock_pd->dstport) : NULL;
+}
+
+static void
+vsock_both_prompt(packet_info *pinfo, char *result)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    uint32_t srcport = vsock_pd ? vsock_pd->srcport : 0;
+    uint32_t dstport = vsock_pd ? vsock_pd->dstport : 0;
+    snprintf(result, MAX_DECODE_AS_PROMPT_LEN, "Both (%u%s%u)", srcport, UTF8_LEFT_RIGHT_ARROW, dstport);
+}
+
+
+typedef struct {
+    uint32_t stream;
+} vsock_stream_info_t;
+
+
+static bool
+vsock_filter_valid(packet_info *pinfo, void *user_data _U_)
+{
+    return proto_is_frame_protocol(pinfo->layers, "vsock");
+}
+
+static char *
+vsock_build_filter_by_id(packet_info *pinfo, void *user_data _U_)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    if (vsock_pd) {
+        return ws_strdup_printf("vsock.stream eq %d", vsock_pd->stream);
+    }
+    return NULL;
+}
+
+
+static char *
+vsock_follow_conv_filter(epan_dissect_t *edt _U_, packet_info *pinfo,
+                         unsigned *stream, unsigned *sub_stream _U_)
+{
+    vsock_p_info_t *vsock_pd = vsock_get_packet_info(pinfo);
+    if (vsock_pd) {
+        *stream = vsock_pd->stream;
+        return ws_strdup_printf("vsock.stream eq %u", vsock_pd->stream);
+    }
+    return NULL;
+}
+
+static char *
+vsock_follow_index_filter(unsigned stream, unsigned sub_stream _U_)
+{
+    return ws_strdup_printf("vsock.stream eq %u", stream);
+}
+
+static char *
+vsock_follow_address_filter(address *src_addr, address *dst_addr,
+                            int src_port, int dst_port)
+{
+    char          src_addr_str[VSOCK_ADDR_STR_MAX_LEN];
+    char          dst_addr_str[VSOCK_ADDR_STR_MAX_LEN];
+
+    address_to_str_buf(src_addr, src_addr_str, sizeof(src_addr_str));
+    address_to_str_buf(dst_addr, dst_addr_str, sizeof(dst_addr_str));
+
+    return ws_strdup_printf("(vsock.src_cid eq %s and vsock.src_port eq %u and "
+                     "vsock.dst_cid eq %s and vsock.dst_port eq %u)"
+                     " or "
+                     "(vsock.src_cid eq %s and vsock.src_port eq %u and "
+                     "(vsock.dst_cid eq %s and vsock.dst_port eq %u)",
+                     src_addr_str, src_port,
+                     dst_addr_str, dst_port,
+                     dst_addr_str, dst_port,
+                     src_addr_str, src_port);
+}
+
+static uint32_t get_vsock_stream_count(void)
+{
+    return vsock_stream_count;
+}
+
+static char *vsock_port_to_display(wmem_allocator_t *allocator, unsigned port)
+{
+    return wmem_strdup_printf(allocator, "%u", port);
+}
+
 static int vsock_addr_to_str(const address* addr, char *buf, int buf_len)
 {
     const uint8_t *addrp = (const uint8_t *)addr->data;
@@ -112,16 +263,59 @@ static int vsock_addr_to_str(const address* addr, char *buf, int buf_len)
 
 static int vsock_addr_str_len(const address* addr _U_)
 {
-    /* 2^64 unsigned int len: 20 digits plus NUL */
-    return 21;
+    return VSOCK_ADDR_STR_MAX_LEN;
+}
+
+static void
+decode_vsock_payload(tvbuff_t *next_tvb, packet_info *pinfo, proto_tree *vsock_tree)
+{
+    proto_tree     *tree = proto_tree_get_parent_tree(vsock_tree);
+    unsigned        sport = pinfo->srcport, dport = pinfo->destport;
+    unsigned        low_port, high_port;
+    bool            try_low_port_first;
+
+    if (sport > dport) {
+        low_port = dport;
+        high_port = sport;
+    } else {
+        low_port = sport;
+        high_port = dport;
+    }
+
+    // TODO should conversation dissector be tried first?
+
+    /*
+     * Try lower port numbers first, assuming these represent service ports.
+     * Only prefer the higher ports if there is no lower port dissector override
+     * and the higher port has an override.
+     */
+    try_low_port_first =
+        dissector_is_uint_changed(vsock_dissector_table, low_port) ||
+        !dissector_is_uint_changed(vsock_dissector_table, high_port);
+
+    // TODO reassembly support
+    if (try_low_port_first &&
+            dissector_try_uint(vsock_dissector_table, low_port, next_tvb, pinfo, tree)) {
+        return;
+    }
+    if (dissector_try_uint(vsock_dissector_table, high_port, next_tvb, pinfo, tree)) {
+        return;
+    }
+    if (!try_low_port_first &&
+            dissector_try_uint(vsock_dissector_table, low_port, next_tvb, pinfo, tree)) {
+        return;
+    }
 }
 
 static int
 dissect_vsock(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
         void *data _U_)
 {
-    proto_item *ti, *virtio_ti;
+    proto_item *ti, *virtio_ti, *pi;
     proto_tree *vsock_tree, *virtio_tree;
+    vsock_p_info_t *vsock_pd;
+    conversation_t *conv;
+    vsock_stream_info_t *vsock_stream;
 
     uint32_t t_len, payload_len, virtio_buf_alloc, op, type,
             virtio_fwd_cnt, virtio_op, virtio_type;
@@ -154,6 +348,15 @@ dissect_vsock(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     proto_tree_add_item_ret_uint(vsock_tree, hf_vsock_dst_port, tvb, offset, 4, ENC_LITTLE_ENDIAN, &pinfo->destport);
     offset += 4;
 
+    pi = proto_tree_add_item(vsock_tree, hf_vsock_cid, tvb, offset - 24, 8, ENC_LITTLE_ENDIAN);
+    proto_item_set_hidden(pi);
+    pi = proto_tree_add_item(vsock_tree, hf_vsock_cid, tvb, offset - 16, 8, ENC_LITTLE_ENDIAN);
+    proto_item_set_hidden(pi);
+    pi = proto_tree_add_item(vsock_tree, hf_vsock_port, tvb, offset - 8, 4, ENC_LITTLE_ENDIAN);
+    proto_item_set_hidden(pi);
+    pi = proto_tree_add_item(vsock_tree, hf_vsock_port, tvb, offset - 4, 4, ENC_LITTLE_ENDIAN);
+    proto_item_set_hidden(pi);
+
     proto_tree_add_item_ret_uint(vsock_tree, hf_vsock_op, tvb, offset, 2, ENC_LITTLE_ENDIAN, &op);
     offset += 2;
 
@@ -176,6 +379,12 @@ dissect_vsock(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
     /* Fill columns */
     col_add_fstr(pinfo->cinfo, COL_INFO, "[%s] %s", op_name, t_name);
     col_set_str(pinfo->cinfo, COL_PROTOCOL, "vSocket");
+
+    /* Store ports for Decode As */
+    vsock_pd = wmem_new0(pinfo->pool, vsock_p_info_t);
+    vsock_pd->srcport = pinfo->srcport;
+    vsock_pd->dstport = pinfo->destport;
+    p_add_proto_data(pinfo->pool, pinfo, proto_vsock, VSOCK_PINFO_KEY, vsock_pd);
 
     /* Create subtree if there is transport information */
     switch (type) {
@@ -219,14 +428,53 @@ dissect_vsock(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             break;
     }
 
+    // TODO detect port reuse by recognizing virtio Connect operations.
+    conv = find_or_create_conversation(pinfo);
+    vsock_stream = (vsock_stream_info_t *)conversation_get_proto_data(conv, proto_vsock);
+    if (!vsock_stream) {
+        vsock_stream = wmem_new0(wmem_file_scope(), vsock_stream_info_t);
+        vsock_stream->stream = vsock_stream_count++;
+        conversation_add_proto_data(conv, proto_vsock, vsock_stream);
+    }
+
+    // Save stream number in per-packet metadata for faster lookups.
+    vsock_pd->stream = vsock_stream->stream;
+
+    pi = proto_tree_add_uint(vsock_tree, hf_vsock_stream, tvb, offset, 0, vsock_stream->stream);
+    proto_item_set_generated(pi);
 
     /* Append payload */
     payload_len = tvb_reported_length_remaining(tvb, payload_offset);
-    if (payload_len)
+    if (payload_len) {
         proto_tree_add_bytes_format(vsock_tree, hf_vsock_payload, tvb, payload_offset, payload_len,
                 NULL, "Payload (%uB)", payload_len);
 
+        tvbuff_t *next_tvb = tvb_new_subset_remaining(tvb, payload_offset);
+
+        if (have_tap_listener(vsock_follow_tap)) {
+            follow_stream_tap_data_t *follow_data = wmem_new0(pinfo->pool, follow_stream_tap_data_t);
+            follow_data->tvb = next_tvb;
+            follow_data->stream_id = vsock_stream->stream;
+            follow_data->substream_id = SUBSTREAM_UNUSED;
+            copy_address_shallow(&follow_data->src, &pinfo->src);
+            copy_address_shallow(&follow_data->dst, &pinfo->dst);
+            follow_data->ptype = vsock_address_type;
+            follow_data->srcport = pinfo->srcport;
+            follow_data->destport = pinfo->destport;
+
+            tap_queue_packet(vsock_follow_tap, pinfo, follow_data);
+        }
+
+        decode_vsock_payload(next_tvb, pinfo, vsock_tree);
+    }
+
     return tvb_reported_length(tvb);
+}
+
+static void
+vsock_init(void)
+{
+    vsock_stream_count = 0;
 }
 
 void
@@ -234,16 +482,22 @@ proto_register_vsock(void)
 {
     static hf_register_info hf[] = {
         { &hf_vsock_src_cid,
-            {"Source cid", "vsock.src_cid", FT_UINT64, BASE_DEC, NULL,
+            {"Source CID", "vsock.src_cid", FT_UINT64, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_vsock_dst_cid,
-            {"Destination cid", "vsock.dst_cid", FT_UINT64, BASE_DEC, NULL,
+            {"Destination CID", "vsock.dst_cid", FT_UINT64, BASE_DEC, NULL,
+                0x0, NULL, HFILL }},
+        { &hf_vsock_cid,
+            {"Source or Destination CID", "vsock.cid", FT_UINT64, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_vsock_src_port,
-            {"Source port", "vsock.src_port", FT_UINT32, BASE_DEC, NULL,
+            {"Source Port", "vsock.src_port", FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_vsock_dst_port,
-            {"Destination port", "vsock.dst_port", FT_UINT32, BASE_DEC, NULL,
+            {"Destination Port", "vsock.dst_port", FT_UINT32, BASE_DEC, NULL,
+                0x0, NULL, HFILL }},
+        { &hf_vsock_port,
+            {"Source or Destination Port", "vsock.port", FT_UINT32, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
         { &hf_vsock_op,
             {"Operation", "vsock.op", FT_UINT16, BASE_DEC, VALS(af_vsockmon_op_names),
@@ -259,7 +513,10 @@ proto_register_vsock(void)
                 0x0, NULL, HFILL }},
         { &hf_vsock_payload,
             { "Payload", "vsock.payload", FT_BYTES, BASE_NONE, NULL,
-                0x0, NULL, HFILL}},
+                0x0, NULL, HFILL }},
+        { &hf_vsock_stream,
+            { "Stream index", "vsock.stream", FT_UINT32, BASE_DEC, NULL,
+                0x0, NULL, HFILL }},
         { &hf_virtio_src_cid,
             {"Source cid", "vsock.virtio.src_cid", FT_UINT64, BASE_DEC, NULL,
                 0x0, NULL, HFILL }},
@@ -296,6 +553,13 @@ proto_register_vsock(void)
         &ett_virtio
     };
 
+    static build_valid_func vsock_da_src_values[1] = {vsock_src_value};
+    static build_valid_func vsock_da_dst_values[1] = {vsock_dst_value};
+    static build_valid_func vsock_da_both_values[2] = {vsock_src_value, vsock_dst_value};
+    static decode_as_value_t vsock_da_values[3] = {{vsock_src_prompt, 1, vsock_da_src_values}, {vsock_dst_prompt, 1, vsock_da_dst_values}, {vsock_both_prompt, 2, vsock_da_both_values}};
+    static decode_as_t vsock_da = {"vsock", "vsock.port", 3, 2, vsock_da_values, "VSOCK", "port(s) as",
+                                 decode_as_default_populate_list, decode_as_default_reset, decode_as_default_change, NULL, NULL, NULL };
+
     vsock_address_type = address_type_dissector_register("AT_VSOCK", "vSocket Address",
             vsock_addr_to_str, vsock_addr_str_len, NULL, NULL, NULL, NULL, NULL);
 
@@ -304,6 +568,15 @@ proto_register_vsock(void)
     proto_register_subtree_array(ett, array_length(ett));
 
     vsock_handle = register_dissector("vsock", dissect_vsock, proto_vsock);
+
+    vsock_dissector_table = register_dissector_table("vsock.port", "VSOCK port", proto_vsock, FT_UINT32, BASE_DEC);
+    register_decode_as(&vsock_da);
+
+    register_init_routine(vsock_init);
+    register_conversation_filter("vsock", "VSOCK", vsock_filter_valid, vsock_build_filter_by_id, NULL);
+    register_follow_stream(proto_vsock, "vsock_follow", vsock_follow_conv_filter, vsock_follow_index_filter, vsock_follow_address_filter,
+                            vsock_port_to_display, follow_stream_tap_listener, get_vsock_stream_count, NULL);
+    vsock_follow_tap = register_tap("vsock_follow");
 }
 
 void

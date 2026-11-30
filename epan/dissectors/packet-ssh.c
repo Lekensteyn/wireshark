@@ -7502,6 +7502,7 @@ proto_reg_handoff_ssh(void)
     dissector_add_uint_range_with_preference("tcp.port", TCP_RANGE_SSH, ssh_handle);
     dissector_add_uint("sctp.port", SCTP_PORT_SSH, ssh_handle);
     dissector_add_uint("sctp.ppi", SSH_PAYLOAD_PROTOCOL_ID, ssh_handle);
+    dissector_add_uint("vsock.port", 22, ssh_handle);   /* systemd-ssh-generator */
     sftp_handle = find_dissector_add_dependency("sftp", proto_ssh);
     data_text_lines_handle = find_dissector_add_dependency("data-text-lines", proto_ssh);
 
