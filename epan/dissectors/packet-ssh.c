@@ -111,8 +111,12 @@ typedef struct {
  * attempted decryption is larger than this, the packet will be assumed to
  * have failed decryption (possibly due to being continuation data).
  * (This could be made a preference.)
+ *
+ * RFC 4253 (Section 6.1) requires support for at least a total packet size of
+ * 35000 (incl. 'packet_length' which is excluded from the following number).
+ * It must be at least 32768 + 16 for SFTP in OpenSSH.
  */
-#define SSH_MAX_PACKET_LEN 32768
+#define SSH_MAX_PACKET_LEN 35000
 
 typedef struct _ssh_message_info_t {
     uint32_t sequence_number;
