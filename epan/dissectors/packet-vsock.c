@@ -29,6 +29,7 @@
 #include <epan/decode_as.h>
 #include <epan/follow.h>
 #include <epan/to_str.h>
+#include <epan/reassemble.h>
 #include <wiretap/wtap.h>
 #include <wsutil/utf8_entities.h>
 
@@ -72,6 +73,9 @@ static int hf_virtio_fwd_cnt;
 
 static int ett_vsock;
 static int ett_virtio;
+
+static reassembly_table vsock_payload_reassembly_table;
+REASSEMBLE_ITEMS_DEFINE(vsock, "VSOCK payload");
 
 static const value_string af_vsockmon_op_names[] = {
     { 0, "Unknown" },
@@ -179,6 +183,7 @@ vsock_both_prompt(packet_info *pinfo, char *result)
 
 typedef struct {
     uint32_t stream;
+    streaming_reassembly_info_t *reassembly_info_per_dir[2];
 } vsock_stream_info_t;
 
 
@@ -267,12 +272,16 @@ static int vsock_addr_str_len(const address* addr _U_)
 }
 
 static void
-decode_vsock_payload(tvbuff_t *next_tvb, packet_info *pinfo, proto_tree *vsock_tree)
+decode_vsock_payload(tvbuff_t *next_tvb, packet_info *pinfo, proto_tree *vsock_tree, vsock_stream_info_t *vsock_stream)
 {
     proto_tree     *tree = proto_tree_get_parent_tree(vsock_tree);
     unsigned        sport = pinfo->srcport, dport = pinfo->destport;
     unsigned        low_port, high_port;
     bool            try_low_port_first;
+
+    dissector_handle_t              handle = NULL;
+    streaming_reassembly_info_t    *streaming_reassembly_info = NULL;
+    int                             dir;
 
     if (sport > dport) {
         low_port = dport;
@@ -293,18 +302,55 @@ decode_vsock_payload(tvbuff_t *next_tvb, packet_info *pinfo, proto_tree *vsock_t
         dissector_is_uint_changed(vsock_dissector_table, low_port) ||
         !dissector_is_uint_changed(vsock_dissector_table, high_port);
 
-    // TODO reassembly support
-    if (try_low_port_first &&
-            dissector_try_uint(vsock_dissector_table, low_port, next_tvb, pinfo, tree)) {
+    if (try_low_port_first) {
+        handle = dissector_get_uint_handle(vsock_dissector_table, low_port);
+    }
+    if (!handle) {
+        handle = dissector_get_uint_handle(vsock_dissector_table, high_port);
+    }
+    if (!try_low_port_first && !handle) {
+        handle = dissector_get_uint_handle(vsock_dissector_table, low_port);
+    }
+    if (!handle) {
+        call_data_dissector(next_tvb, pinfo, tree);
         return;
     }
-    if (dissector_try_uint(vsock_dissector_table, high_port, next_tvb, pinfo, tree)) {
-        return;
+
+    // Determine direction for accessing the reassembly stream state, it doesn't
+    // have to exactly correspond to client/server roles, as long as it is
+    // consistent across dissections.
+    if (sport > dport) {
+        dir = P2P_DIR_SENT;
+    } else if (sport < dport) {
+        dir = P2P_DIR_RECV;
+    } else {
+        dir = cmp_address(&pinfo->src, &pinfo->dst) > 0 ? P2P_DIR_SENT : P2P_DIR_RECV;
     }
-    if (!try_low_port_first &&
-            dissector_try_uint(vsock_dissector_table, low_port, next_tvb, pinfo, tree)) {
-        return;
+
+    /*
+     * Reassembly of VSOCK should be pretty straightforward, assume a
+     * bidirectional stream per conversation. No out-of-order segments, no
+     * sequence numbers. Using reassemble_streaming_data_and_call_subdissector
+     * here for convenience. Known issue: the "segment of a reassembled PDU"
+     * info column text is only present on the first segment of the PDU (BoMSP)
+     * while it should also be present on the middle segments (MoMSP).
+     */
+
+    streaming_reassembly_info = vsock_stream->reassembly_info_per_dir[dir];
+    if (!streaming_reassembly_info) {
+        streaming_reassembly_info = streaming_reassembly_info_new();
+        vsock_stream->reassembly_info_per_dir[dir] = streaming_reassembly_info;
     }
+
+    reassemble_streaming_data_and_call_subdissector(next_tvb, pinfo,
+            0, tvb_reported_length(next_tvb),
+            vsock_tree, tree,
+            vsock_payload_reassembly_table,
+            streaming_reassembly_info,
+            get_virtual_frame_num64(next_tvb, pinfo, 0),
+            handle,
+            tree, NULL,
+            "VSOCK payload", &vsock_fragment_items, hf_vsock_segment);
 }
 
 static int
@@ -465,7 +511,7 @@ dissect_vsock(tvbuff_t *tvb, packet_info *pinfo, proto_tree *tree,
             tap_queue_packet(vsock_follow_tap, pinfo, follow_data);
         }
 
-        decode_vsock_payload(next_tvb, pinfo, vsock_tree);
+        decode_vsock_payload(next_tvb, pinfo, vsock_tree, vsock_stream);
     }
 
     return tvb_reported_length(tvb);
@@ -546,11 +592,15 @@ proto_register_vsock(void)
                 0x0, NULL, HFILL }},
         { &hf_virtio_fwd_cnt,
             {"Fwd cnt", "vsock.virtio.fwd_cnt", FT_UINT32, BASE_DEC, NULL,
-                0x0, NULL, HFILL }}
+                0x0, NULL, HFILL }},
+
+        REASSEMBLE_INIT_HF_ITEMS(vsock, "VSOCK payload", "vsock"),
     };
     static int *ett[] = {
         &ett_vsock,
-        &ett_virtio
+        &ett_virtio,
+
+        REASSEMBLE_INIT_ETT_ITEMS(vsock),
     };
 
     static build_valid_func vsock_da_src_values[1] = {vsock_src_value};
@@ -577,6 +627,8 @@ proto_register_vsock(void)
     register_follow_stream(proto_vsock, "vsock_follow", vsock_follow_conv_filter, vsock_follow_index_filter, vsock_follow_address_filter,
                             vsock_port_to_display, follow_stream_tap_listener, get_vsock_stream_count, NULL);
     vsock_follow_tap = register_tap("vsock_follow");
+    reassembly_table_register(&vsock_payload_reassembly_table,
+                              &addresses_ports_reassembly_table_functions);
 }
 
 void
